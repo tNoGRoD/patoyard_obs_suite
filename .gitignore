@@ -1,22 +1,12 @@
-# Media Files (Too large for git)
-*.mp4
-*.mkv
-*.mp3
-*.aac
-*.wav
-*.mov
-*.avi
-*.xcf
-*.jpg
-*.png
+# Ignore everything
+*
 
-# Temporary Files
-*_master_temp/
-temp_*/
-*.tmp
-*.log
-.DS_Store
+# Whitelist (Allow)
+!*.py
+!*.sh
+!*/
 
-# IDEs
-.vscode/
-.idea/
+# Git internal
+!.gitignore
+!.git/
+
