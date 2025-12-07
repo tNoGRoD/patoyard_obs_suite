@@ -1,0 +1,35 @@
+file '2025a09m10d22h13m29 Frecuencia 02_FINALparte1.mp4'
+file 'La Frecuencia Bauman  - Trailer.mp4_NORMALIZADO.mp4'
+file '2025a09m10d22h13m29 Frecuencia 02_FINALparte2.mp4'
+
+v
+00:00:16
+x
+00:01:37
+v
+02:01:31
+x
+02:03:12
+v
+
+
+ffmpeg -y -i "Frecuencia-VHS_NORMALIZADO.mp4" \
+    -c:v libx264 \
+    -b:v 3000k \
+    -r 30 \
+    -crf 23 \
+    -preset medium \
+    -pix_fmt yuv420p \
+    \
+    -vf "scale=iw*min(1280/iw\,720/ih):ih*min(1280/iw\,720/ih), pad=1280:720:(1280-iw)/2:(720-ih)/2" \
+    \
+    -c:a copy \
+    "Frecuencia-VHS_NORMALIZADO_16-9.mp4"
+
+
+ffmpeg -y -i "Frecuencia-VHS_NORMALIZADO_16-9.mp4" \
+    -c:v copy \
+    -c:a aac \
+    -b:a 192k \
+    -ar 48000 \
+    "Frecuencia-VHS_NORMALIZADO_ORIGINAL-48k.mp4"

@@ -1,0 +1,22 @@
+# Media Files (Too large for git)
+*.mp4
+*.mkv
+*.mp3
+*.aac
+*.wav
+*.mov
+*.avi
+*.xcf
+*.jpg
+*.png
+
+# Temporary Files
+*_master_temp/
+temp_*/
+*.tmp
+*.log
+.DS_Store
+
+# IDEs
+.vscode/
+.idea/
