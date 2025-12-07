@@ -1,3 +1,11 @@
+# =================================================================
+#  Patoyard <> OBS
+#  ---------------------------------------------------------------
+#  Versión: 8.00
+#  Fecha:	2025a12m03
+#  Autor:	Rubén Pina con Gemini3PRO 
+# =================================================================
+
 import subprocess
 import os
 import re
@@ -5,19 +13,19 @@ import datetime
 import json
 import time
 
-# --- LOGGING GLOBAL ---
-LOG_MESSAGES = []
+# =================================================================
+#  CONFIGURACIÓN Y LOG
+# =================================================================
 
+# - LOGGING GLOBAL -
+LOG_MESSAGES = []
 def log_message(message, is_error=False):
     """Captura mensajes para el resumen final e imprime."""
     prefix = "❌ ERROR: " if is_error else "✅ LOG: "
     LOG_MESSAGES.append(prefix + message)
     print(message)
 
-
-# =================================================================
-# 1. CONFIGURACIÓN HARDCODEADA Y OBJETIVOS LUFS
-# =================================================================
+# - CONFIGURACIÓN HARDCODEADA Y OBJETIVOS LUFS -
 CONFIG = {
     # Video
     "V_CODEC": "libx264",
@@ -34,7 +42,7 @@ CONFIG = {
     "TARGET_VOZ_LUFS": "-18",    
     "TARGET_MUSICA_LUFS": "-33", 
     "TARGET_TP": "-2",           
-    # Índices de Stream (Confirmados)
+    # Índices de Streams
     "IDX_VIDEO_MP4": "0:v:0",
     "IDX_VOZ_MP4": "0:a:0",
     "IDX_MUSICA1_MKV": "0:a:1",
@@ -42,8 +50,10 @@ CONFIG = {
 }
 
 # =================================================================
-# FUNCIÓN DE NORMALIZACIÓN LOUDNORM (GLOBAL)
+#  FUNCIONES COMPLEMENTARIAS (UTILITY)
 # =================================================================
+
+# FUNCIÓN. NORMALIZACIÓN LOUDNORM
 def normalize_audio(input_file, output_file, target_i):
     """Normaliza audio en dos pasadas. Maneja el silencio total (-inf) con reemplazo."""
     log_message(f"  > 🔊 Normalizando {os.path.basename(input_file)} a {target_i} LUFS...")
@@ -58,12 +68,10 @@ def normalize_audio(input_file, output_file, target_i):
     result = subprocess.run(command_p1, stderr=subprocess.PIPE, text=True, check=False)
     
     # --- Detección y Manejo de Silencio Total ---
-    # La pista es silenciosa si FFmpeg devuelve error Y menciona -inf/Result too large.
     if result.returncode != 0 and ("measured_I" in result.stderr and ("-inf" in result.stderr or "Result too large" in result.stderr)):
         
         log_message(f"    ⚠️ DETECTADO SILENCIO TOTAL (-inf) en {os.path.basename(input_file)}. Creando archivo silencioso de reemplazo.", is_error=False)
         
-        # Obtener Duración del Archivo de Entrada para crear el silencio
         duration_cmd = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", input_file]
         duration_output = subprocess.run(duration_cmd, capture_output=True, text=True, check=False).stdout.strip()
         
@@ -73,14 +81,13 @@ def normalize_audio(input_file, output_file, target_i):
             log_message(f"❌ Falló la obtención de la duración para el archivo silencioso.", is_error=True)
             return False
 
-        # Comando para crear un archivo WAV silencioso con la duración exacta
         command_silence = [
             "ffmpeg", "-y", 
             "-f", "lavfi", 
             "-i", f"anullsrc=channel_layout=stereo:sample_rate={CONFIG['A_SAMPLERATE']}",
             "-t", str(duration_sec), 
             "-c:a", "pcm_s16le", 
-            "-ar", CONFIG['A_SAMPLERATE'],
+            "-ar", CONFIG['A_SAMPLERATE'], # Usa la tasa de muestreo de CONFIG
             output_file
         ]
         
@@ -88,7 +95,7 @@ def normalize_audio(input_file, output_file, target_i):
             log_message(f"❌ Falló la creación del archivo silencioso de reemplazo.", is_error=True)
             return False
         
-        return True # Éxito: Silencio reemplazado
+        return True
 
     # --- Manejo de Otros Errores de Medición ---
     if result.returncode != 0:
@@ -96,7 +103,7 @@ def normalize_audio(input_file, output_file, target_i):
         log_message(result.stderr, is_error=True)
         return False
         
-    # --- P2: Aplicación (Solo si la medición fue exitosa) ---
+    # --- P2: Aplicación ---
     try:
         stats_line = re.search(r"\{.*?\}", result.stderr, re.DOTALL).group(0)
         stats = json.loads(stats_line)
@@ -114,7 +121,8 @@ def normalize_audio(input_file, output_file, target_i):
             f"measured_LRA={stats.get('input_lra')}:measured_thresh={stats.get('input_thresh')}:"
             f"offset={offset}:linear=true"
         ),
-        "-c:a", "pcm_s16le", "-ar", "44100", output_file
+        "-c:a", "pcm_s16le", "-ar", CONFIG['A_SAMPLERATE'], # Usa la tasa de muestreo de CONFIG
+        output_file
     ]
 
     log_message(f"    > Offset calculado: {offset} dB")
@@ -125,9 +133,101 @@ def normalize_audio(input_file, output_file, target_i):
 
     return True
 
+# FUNCIÓN. OBTENER RESUMEN DE STREAMS DESDE LISTADO
+def obtener_resumen_streams(file_path):
+    """
+    Inspecciona un archivo y devuelve un resumen de sus streams de video y audio.
+    """
+    
+    video_command = [
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=codec_name,width,height,r_frame_rate",
+        "-of", "default=noprint_wrappers=1:nokey=1", file_path
+    ]
+    
+    audio_command = [
+        "ffprobe", "-v", "error", "-select_streams", "a:0",
+        "-show_entries", "stream=codec_name,sample_rate,bit_rate",
+        "-of", "default=noprint_wrappers=1:nokey=1", file_path
+    ]
+
+    try:
+        video_result = subprocess.run(video_command, capture_output=True, text=True, check=True)
+        audio_result = subprocess.run(audio_command, capture_output=True, text=True, check=True)
+        
+        video_specs = video_result.stdout.strip().split('\n')
+        audio_specs = audio_result.stdout.strip().split('\n')
+        
+        # Resumen de Video
+        if len(video_specs) >= 4:
+            v_codec, v_w, v_h, v_fps = video_specs[0], video_specs[1], video_specs[2], video_specs[3]
+            video_summary = f"{v_codec} ({v_w}x{v_h}, {v_fps} FPS)"
+        else:
+            video_summary = "N/A o Incompleto"
+        
+        # Resumen de Audio
+        if len(audio_specs) >= 3:
+            a_codec, a_sr, a_br = audio_specs[0], audio_specs[1], audio_specs[2]
+            a_bitrate_kbps = f"{int(a_br)/1000:.2f}" if a_br.isdigit() else 'N/A'
+            audio_summary = f"{a_codec} ({a_sr} Hz, {a_bitrate_kbps} kb/s)"
+        else:
+            audio_summary = "N/A o Incompleto"
+
+        return video_summary, audio_summary
+        
+    except subprocess.CalledProcessError:
+        return f"Error al inspeccionar: {os.path.basename(file_path)}", "Error al inspeccionar"
+    except Exception:
+        return "Error Desconocido", "Error Desconocido"
+
+# FUNCIÓN. VALIDACIÓN DE CONCATENACIÓN
+def validar_concatenacion(video_files):
+    """
+    Comprueba que el video de todos los archivos sea consistente con el primero.
+    """
+    if not video_files:
+        return False, "La lista de videos está vacía."
+
+    base_specs = None
+    inconsistent_files = []
+    
+    for i, file_path in enumerate(video_files):
+        command = [
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=codec_name,width,height,r_frame_rate",
+            "-of", "default=noprint_wrappers=1:nokey=1", file_path
+        ]
+        
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, check=True)
+            specs = result.stdout.strip().split('\n')
+            
+            if len(specs) < 4:
+                 return False, f"El archivo '{os.path.basename(file_path)}' tiene metadatos incompletos o no tiene stream de video."
+            
+            current_specs = (specs[0], specs[1], specs[2], specs[3])
+
+            if i == 0:
+                base_specs = current_specs
+            elif current_specs != base_specs:
+                inconsistent_files.append((file_path, current_specs))
+
+        except subprocess.CalledProcessError as e:
+            log_message(f"❌ Error al inspeccionar '{os.path.basename(file_path)}'.", is_error=True)
+            log_message(f"Detalle del error: {e.stderr.strip()}", is_error=True)
+            return False, "Fallo en la inspección de FFprobe."
+        
+    if inconsistent_files:
+        return False, f"Se detectaron {len(inconsistent_files)} archivos con especificaciones de video inconsistentes."
+    else:
+        return True, None
+
+
 # =================================================================
-# FUNCIÓN 1: NORMALIZACIÓN Y CORTE (ANTIGUO main)
+#  FUNCIONES PRINCIPALES DE LA SUITE
 # =================================================================
+
+# HERRAMIENTA 01: NORMALIZACIÓN Y CORTE
 def normalizacion_y_corte():
     
     global LOG_MESSAGES
@@ -155,11 +255,14 @@ def normalizacion_y_corte():
     ext = "mp4" 
     temp_dir = f"{base_name}_master_temp"
     cuts_file = os.path.join(temp_dir, "cortes.txt")
-
+    
+    # ⚠️ Nuevo: Definición de la ruta del archivo de unión DENTRO de la carpeta temporal
+    union_list_path = os.path.join(temp_dir, f"{base_name}_union.txt") 
+    
     os.makedirs(temp_dir, exist_ok=True)
     log_message(f"Carpeta temporal de trabajo: {temp_dir}")
 
-    # --- CREACIÓN DEL ARCHIVO DE PLANTILLA ---
+    # --- CREACIÓN DEL ARCHIVO DE PLANTILLA (cortes.txt) ---
     try:
         with open(cuts_file, 'w') as f:
             f.write("v\n")
@@ -261,6 +364,7 @@ def normalizacion_y_corte():
     # 4. BUCLE DE PROCESAMIENTO: CORTE RÁPIDO Y MASTERIZACIÓN
     # =================================================================
     processed_count = 0
+    mastered_files = [] # ⚠️ Lista para generar el archivo de unión
     
     print("\n-------------------------------------------------")
     log_message("--- 4. Ejecutando Cortes Rápidos y Masterización ---")
@@ -284,6 +388,7 @@ def normalizacion_y_corte():
         
         # 1. Definir la RUTA FINAL (en el directorio principal)
         final_output_path = f"{base_name}{segment_suffix}_MASTER.{ext}" 
+        mastered_files.append(final_output_path) # Añadir a la lista de archivos de unión
         
         # 2. Definir rutas temporales para el segmento (TODAS en temp_dir)
         temp_cut_video = os.path.join(temp_dir, f"{base_name}{segment_suffix}_video_cut_temp.{ext}") # Video cortado (temporal)
@@ -344,12 +449,23 @@ def normalizacion_y_corte():
         
         log_message(f"  ✅ Segmento MASTER creado: {final_output_path}")
         
-    # =posición 5. CONTROL DE ÉXITO FINAL Y REVISIÓN DE TEMPORALES
+    # =================================================================
+    # 5. CONTROL DE ÉXITO FINAL, REVISIÓN Y CREACIÓN DE ARCHIVO DE UNIÓN
+    # =================================================================
+    
+    # ⚠️ CREACIÓN AUTOMÁTICA DEL ARCHIVO DE UNIÓN ⚠️
+    try:
+        with open(union_list_path, 'w') as f:
+            for file_path in mastered_files:
+                f.write(f"file '{file_path}'\n")
+        log_message(f"Archivo de unión '{os.path.basename(union_list_path)}' creado en {temp_dir}. ¡Agregue videos externos!", is_error=False)
+    except IOError:
+        log_message(f"❌ Error al crear el archivo de unión: {union_list_path}", is_error=True)
+
     print("\n\n================================================")
     print("        ✨ RESUMEN DE PROCESAMIENTO ✨")
     print("================================================")
     
-    # Imprimir todos los mensajes capturados
     for msg in LOG_MESSAGES:
         print(msg)
         
@@ -358,187 +474,43 @@ def normalizacion_y_corte():
     print("================================================")
     print(f"\n🚨 IMPORTANTE: La carpeta de archivos temporales\n    {temp_dir}\n    NO ha sido eliminada. Por favor, bórrela manualmente.")
 
-import subprocess
-import os
-import re
-# (Asegúrate de que estas importaciones ya estén en la parte superior de tu script)
 
-
-# =================================================================
-# FUNCIÓN DE UTILIDAD: OBTENER RESUMEN DE STREAMS
-# =================================================================
-def obtener_resumen_streams(file_path):
-    """
-    Inspecciona un archivo y devuelve un resumen de sus streams de video y audio.
-    Devuelve (video_summary, audio_summary) o None en caso de error.
-    """
-    
-    # Comando ffprobe para obtener codec_name, width, height, r_frame_rate
-    video_command = [
-        "ffprobe", "-v", "error", "-select_streams", "v:0",
-        "-show_entries", "stream=codec_name,width,height,r_frame_rate",
-        "-of", "default=noprint_wrappers=1:nokey=1", file_path
-    ]
-    
-    # Comando ffprobe para obtener codec_name, sample_rate, bit_rate
-    audio_command = [
-        "ffprobe", "-v", "error", "-select_streams", "a:0",
-        "-show_entries", "stream=codec_name,sample_rate,bit_rate",
-        "-of", "default=noprint_wrappers=1:nokey=1", file_path
-    ]
-
-    try:
-        video_result = subprocess.run(video_command, capture_output=True, text=True, check=True)
-        audio_result = subprocess.run(audio_command, capture_output=True, text=True, check=True)
-        
-        video_specs = video_result.stdout.strip().split('\n')
-        audio_specs = audio_result.stdout.strip().split('\n')
-        
-        # Resumen de Video
-        if len(video_specs) >= 4:
-            v_codec, v_w, v_h, v_fps = video_specs[0], video_specs[1], video_specs[2], video_specs[3]
-            video_summary = f"{v_codec} ({v_w}x{v_h}, {v_fps} FPS)"
-        else:
-            video_summary = "N/A o Incompleto"
-        
-        # Resumen de Audio
-        if len(audio_specs) >= 3:
-            a_codec, a_sr, a_br = audio_specs[0], audio_specs[1], audio_specs[2]
-            # Convertir bps a kb/s y redondear a dos decimales
-            a_bitrate_kbps = f"{int(a_br)/1000:.2f}" if a_br.isdigit() else 'N/A'
-            audio_summary = f"{a_codec} ({a_sr} Hz, {a_bitrate_kbps} kb/s)"
-        else:
-            audio_summary = "N/A o Incompleto"
-
-        return video_summary, audio_summary
-        
-    except subprocess.CalledProcessError:
-        return f"Error al inspeccionar: {os.path.basename(file_path)}", "Error al inspeccionar"
-    except Exception:
-        return "Error Desconocido", "Error Desconocido"
-# =================================================================
-# FUNCIÓN DE UTILIDAD: OBTENER RESUMEN DE STREAMS
-# =================================================================
-def obtener_resumen_streams(file_path):
-    """
-    Inspecciona un archivo y devuelve un resumen de sus streams de video y audio.
-    Devuelve (video_summary, audio_summary) o None en caso de error.
-    """
-    
-    # Comando ffprobe para obtener codec_name, width, height, r_frame_rate
-    video_command = [
-        "ffprobe", "-v", "error", "-select_streams", "v:0",
-        "-show_entries", "stream=codec_name,width,height,r_frame_rate",
-        "-of", "default=noprint_wrappers=1:nokey=1", file_path
-    ]
-    
-    # Comando ffprobe para obtener codec_name, sample_rate, bit_rate
-    audio_command = [
-        "ffprobe", "-v", "error", "-select_streams", "a:0",
-        "-show_entries", "stream=codec_name,sample_rate,bit_rate",
-        "-of", "default=noprint_wrappers=1:nokey=1", file_path
-    ]
-
-    try:
-        video_result = subprocess.run(video_command, capture_output=True, text=True, check=True)
-        audio_result = subprocess.run(audio_command, capture_output=True, text=True, check=True)
-        
-        video_specs = video_result.stdout.strip().split('\n')
-        audio_specs = audio_result.stdout.strip().split('\n')
-        
-        # Resumen de Video
-        if len(video_specs) >= 4:
-            v_codec, v_w, v_h, v_fps = video_specs[0], video_specs[1], video_specs[2], video_specs[3]
-            video_summary = f"{v_codec} ({v_w}x{v_h}, {v_fps} FPS)"
-        else:
-            video_summary = "N/A o Incompleto"
-        
-        # Resumen de Audio
-        if len(audio_specs) >= 3:
-            a_codec, a_sr, a_br = audio_specs[0], audio_specs[1], audio_specs[2]
-            # Convertir bps a kb/s y redondear
-            a_bitrate_kbps = f"{int(a_br)/1000:.2f}" if a_br.isdigit() else 'N/A'
-            audio_summary = f"{a_codec} ({a_sr} Hz, {a_bitrate_kbps} kb/s)"
-        else:
-            audio_summary = "N/A o Incompleto"
-
-        return video_summary, audio_summary
-        
-    except subprocess.CalledProcessError:
-        return f"Error al inspeccionar: {os.path.basename(file_path)}", "Error al inspeccionar"
-    except Exception:
-        return "Error Desconocido", "Error Desconocido"
-
-
-# =================================================================
-# FUNCIÓN DE UTILIDAD: VALIDACIÓN DE CONCATENACIÓN
-# =================================================================
-def validar_concatenacion(video_files):
-    """
-    Comprueba que todos los archivos de video en la lista tengan la misma
-    resolución, códec, y tasa de fotogramas (FPS). Devuelve (is_valid, error_msg).
-    """
-    if not video_files:
-        return False, "La lista de videos está vacía."
-
-    base_specs = None
-    inconsistent_files = []
-    
-    for i, file_path in enumerate(video_files):
-        # Comando ffprobe para obtener codec_name, width, height, r_frame_rate, codec_type
-        command = [
-            "ffprobe", "-v", "error", "-select_streams", "v:0",
-            "-show_entries", "stream=codec_name,width,height,r_frame_rate",
-            "-of", "default=noprint_wrappers=1:nokey=1", file_path
-        ]
-        
-        try:
-            result = subprocess.run(command, capture_output=True, text=True, check=True)
-            specs = result.stdout.strip().split('\n')
-            
-            if len(specs) < 4:
-                 return False, f"El archivo '{os.path.basename(file_path)}' tiene metadatos incompletos o no tiene stream de video."
-            
-            current_specs = (specs[0], specs[1], specs[2], specs[3])
-
-            if i == 0:
-                base_specs = current_specs
-            elif current_specs != base_specs:
-                # Si hay inconsistencia, lo registramos.
-                inconsistent_files.append((file_path, current_specs))
-
-        except subprocess.CalledProcessError as e:
-            log_message(f"❌ Error al inspeccionar '{os.path.basename(file_path)}'.", is_error=True)
-            log_message(f"Detalle del error: {e.stderr.strip()}", is_error=True)
-            return False, "Fallo en la inspección de FFprobe."
-        
-    if inconsistent_files:
-        # Devolvemos False para indicar inconsistencia, pero el mensaje es una ADVERTENCIA
-        return False, f"Se detectaron {len(inconsistent_files)} archivos inconsistentes con las especificaciones base ({base_specs})."
-    else:
-        return True, None
-
-
-# =================================================================
-# FUNCIÓN 2: UNIÓN DE CORTES
-# =================================================================
+# HERRAMIENTA 02: UNIÓN DE CORTES
 def union_de_cortes():
     global LOG_MESSAGES
-    LOG_MESSAGES = [] # Reiniciar logs
+    LOG_MESSAGES = []
 
     print("\n=================================================")
     print(" 🔗 FUNCIÓN SELECCIONADA: UNIÓN DE SEGMENTOS")
     print("=================================================")
 
     # Solicitar el nombre base
-    base_name_input = input("Ingrese el nombre BASE del archivo (ej: 2025a09m10d22h13m29 Frecuencia 02): ")
+    base_name_input = input("Ingrese el nombre BASE del proyecto (para buscar archivos de unión): ")
     
-    # Construir el nombre del archivo de lista y la ruta de salida
-    list_file_name = f"{base_name_input}_union.txt"
+    # ⚠️ Sugerir el archivo de unión que se encuentra en temporales
+    suggested_temp_dir = f"{base_name_input}_master_temp"
+    suggested_list_path = os.path.join(suggested_temp_dir, f"{base_name_input}_union.txt")
+    
+    list_file_name = None
+
+    if os.path.exists(suggested_list_path):
+        print(f"\nSe encontró el archivo de unión en el proyecto '{base_name_input}'.")
+        choice = input(f"¿Desea usar el archivo '{os.path.basename(suggested_list_path)}' (S/N)? ").strip().lower()
+        
+        if choice == 's':
+            list_file_name = suggested_list_path
+            log_message(f"✅ Usando archivo de unión sugerido: {list_file_name}")
+        else:
+            list_file_name = input("Ingrese la RUTA/NOMBRE del archivo de unión alternativo: ")
+    else:
+        list_file_name = input("Ingrese la RUTA/NOMBRE del archivo de unión (ej: proyecto_union.txt): ")
+    
+    # -----------------------------------------------------------------
+
     output_file_name = f"{base_name_input}_UNION_MASTER.mp4"
     
     if not os.path.exists(list_file_name):
-        log_message(f"❌ Error: Archivo de lista '{list_file_name}' no encontrado en el directorio actual.", is_error=True)
+        log_message(f"❌ Error: Archivo de lista '{list_file_name}' no encontrado.", is_error=True)
         return
 
     # 1. Leer la lista de archivos a concatenar
@@ -551,8 +523,11 @@ def union_de_cortes():
                     match = re.search(r"file\s+'(.+?)'", line)
                     if match:
                         file_path = match.group(1)
+                        # Buscamos el archivo en el directorio actual y en el directorio temporal
                         if os.path.exists(file_path):
                             video_files_to_join.append(file_path)
+                        elif os.path.exists(os.path.join(os.path.dirname(list_file_name), file_path)):
+                            video_files_to_join.append(os.path.join(os.path.dirname(list_file_name), file_path))
                         else:
                             log_message(f"❌ Advertencia: Archivo '{file_path}' listado pero no encontrado. Saltando.", is_error=True)
     except IOError:
@@ -572,40 +547,37 @@ def union_de_cortes():
     for i, file_path in enumerate(video_files_to_join):
         v_summary, a_summary = obtener_resumen_streams(file_path)
         
-        # Comprobar la consistencia del VIDEO con el primer archivo (para validación)
         current_v_specs = v_summary.split('(')[0].strip() if '(' in v_summary else v_summary
         if i == 0:
             base_v_specs = current_v_specs
         elif current_v_specs != base_v_specs:
             inconsistent_count += 1
         
-        # Añadir todos los datos al resumen (incluyendo el estado de consistencia)
         is_consistent = (current_v_specs == base_v_specs)
         summary_data.append((os.path.basename(file_path), v_summary, a_summary, is_consistent))
 
     # --- Imprimir la tabla de Resumen Tabular (Doble Línea) ---
     
-    COL_WIDTH_VIDEO = 30 # Ancho fijo para las columnas de datos
+    COL_WIDTH_VIDEO = 30
     COL_WIDTH_AUDIO = 25
+    TOTAL_WIDTH = 95 # Se ha mantenido el ancho para la compatibilidad visual
 
-    print("\n" + "="*95)
+    print("\n" + "="*TOTAL_WIDTH)
     print(f"| {'#':<3} | {'ARCHIVO':<30} | {'VIDEO (Base)':<{COL_WIDTH_VIDEO}} | {'AUDIO':<{COL_WIDTH_AUDIO}} |")
-    print("|" + "-"*95)
+    print("|" + "-"*TOTAL_WIDTH)
     
     for i, (name, v_sum, a_sum, is_consistent) in enumerate(summary_data):
         
-        # LÍNEA 1: Nombre del Archivo
         print(f"| {i+1:<3} | {name:<30} | {'':<{COL_WIDTH_VIDEO}} | {'':<{COL_WIDTH_AUDIO}} |")
         
-        # LÍNEA 2: Especificaciones de Video y Audio (Alineadas)
         v_warn = "" if is_consistent else "⚠️"
         v_display = f"{v_warn} {v_sum}"
         a_display = f"{a_sum}"
         
         print(f"| {'':<3} | {'Datos':<30} | {v_display:<{COL_WIDTH_VIDEO}} | {a_display:<{COL_WIDTH_AUDIO}} |")
-        print("|" + "-"*95)
+        print("|" + "-"*TOTAL_WIDTH)
 
-    print("="*95 + "\n")
+    print("="*TOTAL_WIDTH + "\n")
 
     # 3. Decisión del Usuario
     if inconsistent_count > 0:
@@ -628,8 +600,8 @@ def union_de_cortes():
     # 4. Concatenación Final Rápida
     log_message("\n--- 4. Ejecutando Concatenación Rápida (-f concat -c copy) ---")
     
-    # Crear un archivo de lista temporal seguro para FFmpeg
-    temp_list_file = "temp_concat_list.txt"
+    temp_list_file = os.path.join(os.path.dirname(list_file_name) or '.', "temp_concat_list.txt") # Crea el temporal junto al archivo de unión
+    
     try:
         with open(temp_list_file, 'w') as f:
             for file_path in video_files_to_join:
@@ -638,7 +610,6 @@ def union_de_cortes():
         log_message("❌ Error: No se pudo crear el archivo de lista temporal.", is_error=True)
         return
 
-    # Comando de concatenación
     command_concat = [
         "ffmpeg", "-y", 
         "-f", "concat", 
@@ -655,7 +626,6 @@ def union_de_cortes():
     except subprocess.CalledProcessError:
         log_message("❌ Falló el proceso de concatenación de FFmpeg.", is_error=True)
     finally:
-        # Limpieza
         if os.path.exists(temp_list_file):
             os.remove(temp_list_file)
 
@@ -667,11 +637,9 @@ def union_de_cortes():
         print(msg)
     print("------------------------------------------------")
     print("Proceso de Unión finalizado. Volviendo al menú.")
-# NOTA: Asegúrate de que los archivos listados en el archivo _union.txt
-# (ej. "file 'video_corte01_MASTER.mp4'") existan en el mismo directorio que el script.
 
 # =================================================================
-# FUNCIÓN PRINCIPAL: MENÚ DE INICIO
+# MENÚ PRINCIPAL: MENÚ DE INICIO
 # =================================================================
 def main():
     while True:
@@ -680,7 +648,7 @@ def main():
         print("=================================================")
         print("Seleccione la función a ejecutar:")
         print("  1. ✂️ Normalización y Corte de Video/Audio")
-        print("  2. 🔗 Unión de Segmentos Masterizados (Función no disponible)")
+        print("  2. 🔗 Unión de Segmentos Masterizados")
         print("  0. 🚪 Salir")
         print("-------------------------------------------------")
         
