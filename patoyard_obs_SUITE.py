@@ -1,16 +1,20 @@
-# =================================================================
+# =============================================================================
 #  Patoyard <> OBS
-#  ---------------------------------------------------------------
-#  Versión: 8.03
-#  Fecha:   2025-12-05
+#  ---------------------------------------------------------------------------
+#  Versión: 8.05
+#  Fecha:   2025-12-08
 #  Autor:   Rubén Pina con Gemini3PRO (Refactorizado)
-#  Cambios: - v8.03: Corrección crítica en ruta de lista de unión (fuera de temp).
-#           - v8.02: - Limpieza automática de archivos temporales (shutil).
-#                    - Implementación de módulo standard logging.
-#                    - Modularización de funciones monolíticas.
-#                    - Manejo de excepciones más robusto (try/finally).
-#                    - Eliminación de variables globales de estado.
-# =================================================================
+#  Cambios: 
+#  - v8.05: Corrección crítica en normalización (infinito).
+#           Soporte para flag '-debug' (preserva temporales).
+#  - v8.04: Cambio automático al directorio PADRE para ejecución.
+#  - v8.03: Corrección crítica en ruta de lista de unión (fuera de temp).
+#  - v8.02: Limpieza automática de archivos temporales (shutil).
+#           Implementación de módulo standard logging.
+#           Modularización de funciones monolíticas.
+#           Manejo de excepciones más robusto (try/finally).
+#           Eliminación de variables globales de estado.
+# =============================================================================
 
 import subprocess
 import os
@@ -20,10 +24,11 @@ import json
 import time
 import shutil
 import logging
+import sys
 
-# =================================================================
+# =============================================================================
 #  CONFIGURACIÓN Y LOG
-# =================================================================
+# =============================================================================
 
 # Configuración de Logging
 logging.basicConfig(
@@ -60,9 +65,16 @@ CONFIG = {
     "IDX_MUSICA2_MKV": "0:a:2",
 }
 
-# =================================================================
+# =============================================================================
+#  ESTADO DE SESIÓN
+# =============================================================================
+SESSION_CONTEXT = {
+    "last_base_name": None
+}
+
+# =============================================================================
 #  WRAPPER FFmpeg Y UTILIDADES
-# =================================================================
+# =============================================================================
 
 def run_ffmpeg(command, check=True, capture=False):
     """
@@ -104,17 +116,24 @@ def obtener_resumen_streams(file_path):
                 n, d = map(int, v_lines[3].split('/'))
                 fps = n/d if d else 0
             except: pass
-            data.update({"width": v_w, "height": v_h, "fps": fps, 
+            data.update({"width": v_w, "height": v_h, "fps": fps, "v_codec": v_lines[0],
                          "v_str": f"{v_lines[0]} ({v_w}x{v_h}, {fps:.2f}fps)"})
-            
+        
+        if len(a_lines) >= 2: # At least codec and sample_rate
+            try:
+                a_codec = a_lines[0]
+                a_sr = a_lines[1]
+                data["a_str"] = f"{a_codec} ({a_sr}Hz)"
+            except: pass
+
         return data
     except Exception:
         logger.warning(f"No se pudieron leer metadatos de {os.path.basename(file_path)}")
         return None
 
-# =================================================================
+# =============================================================================
 #  NORMALIZACIÓN DE AUDIO
-# =================================================================
+# =============================================================================
 
 def normalize_audio(input_file, output_file, target_i):
     """
@@ -142,10 +161,27 @@ def normalize_audio(input_file, output_file, target_i):
         logger.error(f"❌ Error en análisis loudnorm de {input_file}")
         return False
 
-    # Pasada 2: Aplicación Lineal
     try:
         stats = json.loads(re.search(r"\{.*?\}", res.stderr, re.DOTALL).group(0))
+        
+        # Detección de Silencio/Infinito (Correción v8.05)
+        input_i = stats.get('input_i')
         offset = stats.get('target_offset')
+        is_inf = False
+        
+        # Comprobar si hay valores infinitos
+        for val in [input_i, offset]:
+            if str(val).lower().strip().replace('"', '') in ['-inf', 'inf', 'nan']:
+                is_inf = True
+                break
+                
+        if is_inf:
+            logger.warning(f"⚠️  SILENCIO ABSOLUTO DETECTADO: {os.path.basename(input_file)}")
+            print(f"\n[ATENCIÓN] La pista '{os.path.basename(input_file)}' no tiene audio detectado (Silencio/Infinito).")
+            print("Se generará una pista de silencio sintético para evitar errores.")
+            input(">>> Presione [ENTER] para confirmar y continuar...")
+            return _generar_silencio(input_file, output_file)
+
         logger.info(f"   > Offset calculado: {offset} dB")
         
         cmd_p2 = [
@@ -177,9 +213,9 @@ def _generar_silencio(ref_file, out_file):
     except Exception:
         return False
 
-# =================================================================
+# =============================================================================
 #  LÓGICA PRINCIPAL: NORMALIZACIÓN Y CORTE
-# =================================================================
+# =============================================================================
 
 def _setup_workspace(base_name):
     temp_dir = f"{base_name}_master_temp"
@@ -188,8 +224,12 @@ def _setup_workspace(base_name):
     os.makedirs(temp_dir)
     return temp_dir
 
-def _crear_plantilla(temp_dir):
-    path = os.path.join(temp_dir, "cortes.txt")
+def _crear_plantilla(base_name):
+    path = f"{base_name}_cortes.txt"
+    if os.path.exists(path):
+        logger.info(f"Usando plantilla existente: {path}")
+        return path
+
     with open(path, 'w') as f:
         f.write("v\n00:00:00\nx\n00:00:00\nv\n")
     return path
@@ -207,8 +247,25 @@ def _parsear_cortes(cortes_file):
     return tipos, tiempos
 
 def tool_normalizacion_corte():
-    print("\n=== ✂️ NORMALIZACIÓN Y CORTE (v8.03) ===")
-    base_name = input("Nombre BASE del archivo (sin extensión): ").strip()
+    print("\n=== ✂️ NORMALIZACIÓN Y CORTE (v8.04) ===")
+    
+    # Contexto previo como default
+    last_base = SESSION_CONTEXT.get("last_base_name")
+    prompt = "Nombre BASE del archivo (sin extensión)"
+    if last_base:
+        prompt += f" [{last_base}]"
+    prompt += ": "
+    
+    base_name = input(prompt).strip()
+    
+    # Si el usuario da Enter vacío y hay contexto, usar contexto
+    if not base_name and last_base:
+        base_name = last_base
+        print(f"   -> Usando: {base_name}")
+    
+    if base_name:
+        SESSION_CONTEXT["last_base_name"] = base_name
+        
     mp4_in = f"{base_name}.mp4"
     mkv_in = f"{base_name}.mkv"
 
@@ -222,9 +279,9 @@ def tool_normalizacion_corte():
 
     try:
         # 2. DEFINICIÓN DE CORTES
-        cortes_path = _crear_plantilla(temp_dir)
-        print(f"\n📝 Plantilla creada en: {cortes_path}")
-        print("   -> Edite el archivo 'cortes.txt' con los tiempos.")
+        cortes_path = _crear_plantilla(base_name)
+        print(f"\n📝 Plantilla gestionada en: {cortes_path}")
+        print(f"   -> Edite el archivo '{os.path.basename(cortes_path)}' con los tiempos.")
         input("   -> Presione [ENTER] cuando haya guardado los cambios...")
 
         seg_types, cuts = _parsear_cortes(cortes_path)
@@ -310,7 +367,7 @@ def tool_normalizacion_corte():
         
         # 5. GENERAR LISTA DE UNIÓN
         # CORRECCIÓN V8.03: La lista se crea en la raíz, no en temp_dir
-        union_file = f"{base_name}_union_list.txt"
+        union_file = f"{base_name}_union.txt"
         with open(union_file, 'w') as f:
             for mf in master_files:
                 f.write(f"file '{mf}'\n")
@@ -325,20 +382,35 @@ def tool_normalizacion_corte():
 
     finally:
         # 6. LIMPIEZA AUTOMÁTICA
-        if os.path.exists(temp_dir):
+        if "-debug" in sys.argv:
+            logger.info(f"🐛 MODO DEBUG: Preservando directorio temporal {temp_dir}")
+        elif os.path.exists(temp_dir):
             logger.info(f"🧹 Limpiando directorio temporal: {temp_dir}")
             try:
                 shutil.rmtree(temp_dir)
             except Exception as e:
                 logger.error(f"No se pudo borrar temp_dir: {e}")
 
-# =================================================================
+# ==============================================================================
 #  OTRAS HERRAMIENTAS
-# =================================================================
+# ==============================================================================
 
 def tool_union_cortes():
     print("\n=== 🔗 UNIÓN DE CORTES ===")
-    list_file = input("Archivo de lista (.txt): ").strip()
+    
+    list_file = ""
+    last_base = SESSION_CONTEXT.get("last_base_name")
+    
+    if last_base:
+        default_file = f"{last_base}_union.txt"
+        print(f"Contexto previo detectado: '{last_base}'")
+        resp = input(f"¿Usar lista '{default_file}'? [S/n]: ").strip().lower()
+        if resp in ('', 's', 'si', 'y'):
+            list_file = default_file
+            print(f"   -> Usando: {list_file}")
+
+    if not list_file:
+        list_file = input("Archivo de lista (.txt): ").strip()
     if not os.path.exists(list_file):
         logger.error("Archivo no encontrado")
         return
@@ -363,37 +435,110 @@ def tool_adaptar_externo():
     target_w, target_h = map(int, CONFIG['V_RES'].split('x'))
     
     logger.info(f"Origen: {w}x{h} -> Objetivo: {CONFIG['V_RES']}")
+    logger.info(f"Audio detectado: {info.get('a_str', 'N/A')}")
     
-    # Selección de geometría simple
-    print("1. Fit (Bandas negras) [Default]")
-    print("2. Fill (Recortar)")
-    op = input("Opción (1/2): ").strip()
+    # Auto-detect fit if resolution matches
+    compatible_video = False
     
-    vf = ""
-    if op == '2':
-        vf = f"scale='max({target_w},iw*{target_h}/ih):max({target_h},ih*{target_w}/iw)',crop={target_w}:{target_h}"
-    else:
-        vf = f"scale='min({target_w},iw*{target_h}/ih):min({target_h},ih*{target_w}/iw)',pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2"
+    # Tolerancia FPS
+    target_fps = float(CONFIG['V_FPS'])
+    src_fps = info.get('fps', 0.0)
+    fps_ok = abs(src_fps - target_fps) < 0.1
+    
+    # Codec 'h264' usually appears as 'h264' in ffprobe
+    codec_ok = 'h264' in info.get('v_codec', '').lower()
 
-    f_out = f"ADAPTADO_{os.path.basename(f_in)}"
+    if w == target_w and h == target_h:
+        msg = f"✅ La resolución coincide ({CONFIG['V_RES']})."
+        if fps_ok and codec_ok:
+            msg += " FPS y Codec (h264) también coinciden."
+            compatible_video = True
+        else:
+            msg += f" Pero FPS({src_fps:.2f}) o Codec({info.get('v_codec')}) difieren."
+            
+        print(msg)
+        if compatible_video:
+            print("🚀 SE COPIARÁ EL VIDEO SIN RECODIFICAR (Más rápido, misma calidad).")
+        else:
+            print("⚠️  Se recodificará para estandarizar (3000k, 30fps).")
+            
+        input(">>> Presione [ENTER] para confirmar y continuar...")
+        op = '1'
+    else:
+        # Selección de geometría simple
+        print("\n--- Audio Normalization ---")
+        print(f"1. Voz ({CONFIG['TARGET_VOZ_LUFS']} LUFS) [Default]")
+        print(f"2. Música ({CONFIG['TARGET_MUSICA_LUFS']} LUFS)")
+        op_audio = input("Opción Audio (1/2): ").strip()
+        target_lufs = CONFIG['TARGET_MUSICA_LUFS'] if op_audio == '2' else CONFIG['TARGET_VOZ_LUFS']
+
+        print("\n--- Geometría ---")
+        print("1. Fit (Bandas negras) [Default]")
+        print("2. Fill (Recortar)")
+        op = input("Opción Video (1/2): ").strip()
+    
+    vf = None
+    c_v_args = []
+    
+    if compatible_video:
+        c_v_args = ["-c:v", "copy"]
+    else:
+        c_v_args = [
+            "-c:v", CONFIG['V_CODEC'], "-b:v", CONFIG['V_BITRATE'], "-r", CONFIG['V_FPS']
+        ]
+        if op == '2':
+            vf = f"scale='max({target_w},iw*{target_h}/ih):max({target_h},ih*{target_w}/iw)',crop={target_w}:{target_h}"
+        else:
+            # Modo 1 (Fit) o default
+            if w == target_w and h == target_h:
+                # Si coincide exacto, no escalamos ni ponemos padding (o padding 0)
+                # Pero para seguridad de formato de pixel/codec, podemos dejarlo pasar o usar null
+                # Usaremos escala simple para asegurar
+                vf = f"scale={target_w}:{target_h}"
+            else:
+                vf = f"scale='min({target_w},iw*{target_h}/ih):min({target_h},ih*{target_w}/iw)',pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2"
+
+    base_in = os.path.splitext(os.path.basename(f_in))[0]
+    f_out = f"{base_in}_NORMALIZADO.mp4"
     
     try:
+        # Si ya definimos target_lufs arriba (caso manual), lo usamos.
+        # Si fue caso automático (compatible_video=True), por defecto usamos VOZ
+        # o podríamos haber preguntado también.
+        # Para ser consistentes: preguntemos siempre si no se ha definido.
+        if 'target_lufs' not in locals():
+            print("\n--- Audio Normalization (Auto-Mode) ---")
+            print(f"1. Voz ({CONFIG['TARGET_VOZ_LUFS']} LUFS) [Default]")
+            print(f"2. Música ({CONFIG['TARGET_MUSICA_LUFS']} LUFS)")
+            # Usar input con timeout sería ideal pero complejo aquí, pausamos.
+            op_audio = input("Opción Audio (1/2): ").strip()
+            target_lufs = CONFIG['TARGET_MUSICA_LUFS'] if op_audio == '2' else CONFIG['TARGET_VOZ_LUFS']
+
         # Extraemos audio y normalizamos si se pide...
         temp_wav = "temp_adapt_audio.wav"
         temp_norm = "temp_adapt_norm.wav"
         
         run_ffmpeg(["ffmpeg", "-y", "-i", f_in, "-vn", "-c:a", "pcm_s16le", temp_wav])
-        normalize_audio(temp_wav, temp_norm, CONFIG['TARGET_VOZ_LUFS'])
+        normalize_audio(temp_wav, temp_norm, target_lufs)
         
-        run_ffmpeg([
-            "ffmpeg", "-y", "-i", f_in, "-i", temp_norm,
-            "-map", "0:v:0", "-map", "1:a:0",
-            "-vf", vf,
-            "-c:v", CONFIG['V_CODEC'], "-b:v", CONFIG['V_BITRATE'], "-r", CONFIG['V_FPS'],
-            "-c:a", CONFIG['A_CODEC'], "-ar", CONFIG['A_SAMPLERATE'],
-            f_out
-        ])
+        cmd_final = ["ffmpeg", "-y", "-i", f_in, "-i", temp_norm, "-map", "0:v:0", "-map", "1:a:0"]
+        
+        if vf:
+            cmd_final.extend(["-vf", vf])
+            
+        cmd_final.extend(c_v_args)
+        
+        # Audio args
+        cmd_final.extend(["-c:a", CONFIG['A_CODEC'], "-ar", CONFIG['A_SAMPLERATE'], f_out])
+
+        run_ffmpeg(cmd_final)
         logger.info(f"✅ Video adaptado: {f_out}")
+        
+        # ACTUALIZACIÓN DE CONTEXTO
+        new_base = f"{base_in}_NORMALIZADO"
+        SESSION_CONTEXT["last_base_name"] = new_base
+        logger.info(f"🔄 Contexto actualizado a: {new_base}")
+
         
     except Exception as e:
         logger.error(f"Error: {e}")
@@ -401,14 +546,32 @@ def tool_adaptar_externo():
         for f in [temp_wav, temp_norm]:
             if os.path.exists(f): os.remove(f)
 
-# =================================================================
+# ======================================================================================
 #  MAIN
-# =================================================================
+# ======================================================================================
 
 def main():
+    # -------------------------------------------------------------
+    # v8.04: CONFIGURACIÓN DE ENTORNO
+    # Detectar el directorio donde está el script y subir un nivel
+    # para trabajar en la carpeta "padre" (workspace del usuario).
+    # -------------------------------------------------------------
+    script_path = os.path.abspath(__file__)
+    script_dir = os.path.dirname(script_path)
+    parent_dir = os.path.dirname(script_dir)
+    
+    try:
+        os.chdir(parent_dir)
+        # Hack visual: imprimir solo si no hay ruido previo
+        print(f"\n📂 WORKSPACE: {parent_dir}")
+        logger.info(f"Directorio de trabajo establecido en: {parent_dir}")
+    except Exception as e:
+        logger.error(f"❌ No se pudo cambiar al directorio de trabajo: {e}")
+        return
+
     while True:
         print("\n========================================")
-        print("   PATAYOB OBS SUITE v8.03 (STABLE)")
+        print("   PATAYOB OBS SUITE v8.04 (FOLDER-AWARE)")
         print("========================================")
         print("1. Normalización y Corte (Smart)")
         print("2. Unión de Partes")
@@ -425,3 +588,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
